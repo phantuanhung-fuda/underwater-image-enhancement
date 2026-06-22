@@ -2,6 +2,11 @@
 
 U-Net trained with physics-guided input channels (UDCP transmission map + background light) on the EUVP benchmark.
 
+Two model families are provided:
+
+- **Deterministic U-Net** (`train.py`) — the standard 4-level U-Net (`unet_*` and the ResNet / MobileNet / Mamba backbones).
+- **PUIE-UNet** (`PUIE-Unet.py`) — a **probabilistic** variant that grafts PUIE-Net's conditional-VAE mechanism (prior/posterior latent encoders + KL divergence, trained with an ELBO) onto the same deeper U-Net backbone. At inference it can run deterministically (MC) or average several prior samples (MP) for an ensembling boost.
+
 ---
 
 ## Environment Setup (Conda)
@@ -129,6 +134,76 @@ Checkpoints are saved to `./checkpoints/` and the training history JSON to `./re
 
 ---
 
+## PUIE-UNet (Probabilistic variant)
+
+`PUIE-Unet.py` combines two ideas:
+
+- **From PUIE-Net** — a conditional VAE. A **prior** encoder sees only the (physics-augmented) input; a **posterior** encoder also sees the ground truth. Each branch produces two latent codes — a *mean* latent `u` and a *std* latent `s` — injected back into the decoder via FiLM modulation `InstanceNorm(feat) · |s| + u`. Training optimises an **ELBO** = reconstruction + `β · KL(posterior ‖ prior)`. At test time only the prior branch runs.
+- **From this repo** — the deeper 4-level U-Net backbone, the physics front-end (UDCP `t(x)` + background light `B`), `CompositeLoss` (L1 + VGG + SSIM) as the reconstruction term, plus the dataset loaders, scheduler, early-stopping, checkpointing and metric suite (all reused, not re-written).
+
+> The *backbone* part of `--model` is ignored here (the backbone is always PUIE-UNet); only the **channel variant** (`3ch` / `4ch_t` / `4ch_b` / `5ch`) is used to pick the physics front-end.
+
+### Training
+
+```bash
+conda activate uwir
+
+# 5-channel PUIE-UNet on UIEB, with KL annealing
+python PUIE-Unet.py \
+    --dataset uieb \
+    --data_train_uieb ./datasets/UIEB \
+    --model unet_5ch \
+    --batchSize 8 \
+    --nEpochs 200 \
+    --kl_weight 1.0 \
+    --kl_anneal_epochs 20 \
+    --run_name puie_unet_uieb
+
+# RGB-only PUIE-UNet on EUVP
+python PUIE-Unet.py --dataset euvp --data_train_euvp ./datasets/EUVP --model unet_3ch
+```
+
+PUIE-specific arguments (in addition to all of `train.py`'s; see `data/options.py`):
+
+| Argument | Default | Description |
+|---|---|---|
+| `--latent_dim` | `20` | Dimensionality of each (`u` / `s`) latent code |
+| `--kl_weight` | `1.0` | Max weight `β` on the KL term of the ELBO |
+| `--kl_anneal_epochs` | `20` | Linearly ramp `β` from 0 → `--kl_weight` over N epochs (`0` = off) |
+| `--num_samples` | `1` | Prior samples averaged at validation-metric time (`1` = MC, `>1` = MP) |
+
+The training log adds two columns, **Recon** and **KL**, so you can watch the ELBO terms separately. Checkpoints follow the same layout as `train.py` (`best_model.pth`, `last_model.pth`, `epoch_XXXX.pth`, `training_history.json`).
+
+### Inference / Evaluation
+
+`PUIE-Unet-test.py` loads a checkpoint, runs the prior branch, saves enhanced images, and (when ground truth is available) reports the full metric suite.
+
+```bash
+# Paired UIEB test set → save outputs + PSNR/SSIM/CIEDE2000/UCIQE/UIQM
+python PUIE-Unet-test.py \
+    --model unet_5ch \
+    --resume ./checkpoints/puie_unet_uieb_XXXXXXXX_XXXXXX/best_model.pth \
+    --data_val_uieb   ./datasets/UIEB/test/input \
+    --data_valgt_uieb ./datasets/UIEB/test/reference \
+    --num_samples 8 \
+    --val_folder ./results/puie_unet_uieb
+
+# No-reference folder (U45) → save outputs only
+python PUIE-Unet-test.py \
+    --model unet_3ch \
+    --resume ./checkpoints/run/best_model.pth \
+    --data_val_u45 ./datasets/U45 \
+    --num_samples 8 \
+    --val_folder ./results/puie_u45
+```
+
+- `--num_samples 1` → **MC** mode (deterministic, uses the prior means).
+- `--num_samples N > 1` → **MP** mode (averages N prior samples — reduces variance, often a small PSNR/SSIM gain).
+
+> **Important:** pass the same `--latent_dim` used during training (default `20`), otherwise the checkpoint's tensor shapes will not match.
+
+---
+
 ## Evaluation
 
 ```bash
@@ -175,7 +250,9 @@ underwater-image-enhancement/
 ├── loss/
 │   └── losses.py        — CompositeLoss (L1 + VGG Perceptual + SSIM)
 ├── measure_underwater.py — PSNR, SSIM, CIEDE2000, UCIQE, UIQM metrics
-├── train.py             — Main training loop
+├── train.py             — Main training loop (deterministic U-Net)
+├── PUIE-Unet.py         — PUIE-UNet model + probabilistic (ELBO) training loop
+├── PUIE-Unet-test.py    — PUIE-UNet inference / evaluation (MC & MP modes)
 ├── eval.py              — Test-set evaluation
 ├── net_test.py          — Model profiling (time / params / FLOPs)
 ├── requirements.txt     — pip dependencies
@@ -190,5 +267,7 @@ underwater-image-enhancement/
 |---|---|---|---|---|
 | `unet_3ch` (RGB only) | — | — | — | — |
 | `unet_5ch` (proposed) | — | — | — | — |
+| PUIE-UNet `unet_5ch` (MC) | — | — | — | — |
+| PUIE-UNet `unet_5ch` (MP, 8 samples) | — | — | — | — |
 
 *Fill in after training.*
